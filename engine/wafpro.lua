@@ -1072,7 +1072,7 @@ local function cust_subject(c, ctx)
     elseif fld == 'cookie' then return ngx.var.http_cookie
     elseif fld == 'args' then return ctx.args
     elseif fld == 'uri_param' then
-        local a = ngx.req.get_uri_args()
+        local a = ngx.req.get_uri_args(tonumber((state.cfg or {}).max_params) or 8000)
         local v = a[c.extra]
         if type(v) == 'table' then v = v[1] end
         return v
@@ -1348,18 +1348,207 @@ local function regex_judge(rules, skip_free)
     end
 end
 
+-- How many query / form parameters are decoded and judged. Requests with
+-- more are refused outright (max_params), so nothing past this limit can
+-- ride along unexamined.
+local function arg_limit()
+    return tonumber((state.cfg or {}).max_params) or 8000
+end
+
+-- Stream the request body (memory or temp file) to fn in chunks; fn returns
+-- true to stop. At most mp_scan_mb of a spilled body is read.
+local function each_body_chunk(fn)
+    local data = ngx.req.get_body_data()
+    if data then return fn(data) end
+    local fp = ngx.req.get_body_file()
+    if not fp then return end
+    local f = io.open(fp, 'rb')
+    if not f then return end
+    local limit = (tonumber(state.cfg.mp_scan_mb) or 64) * 1048576
+    local seen = 0
+    while seen < limit do
+        local chunk = f:read(262144)
+        if not chunk then break end
+        seen = seen + #chunk
+        local stop = fn(chunk)
+        if stop then f:close(); return stop end
+    end
+    f:close()
+end
+
+-- boundary= parameter of a multipart Content-Type. The parameter name is
+-- case-insensitive, its value is not.
+local function mp_boundary(ct)
+    local _, e = ct:lower():find('boundary=', 1, true)
+    if not e then return nil end
+    local rest = ct:sub(e + 1)
+    return rest:match('^"([^"]+)"') or rest:match('^([^;%s]+)')
+end
+
+-- The text fields of a multipart/form-data body — what PHP puts in $_POST.
+-- File parts (filename=) are skipped without buffering. Returns
+-- (args table shaped like ngx.decode_args, field count, error or nil).
+local MP_VALUE_MAX = 65536
+local function multipart_fields(ct)
+    local boundary = mp_boundary(ct)
+    if not boundary or #boundary > 200 then return nil, 0, 'multipart without a usable boundary' end
+    local marker = '\n--' .. boundary
+    local limit = arg_limit()
+    ngx.req.read_body()
+
+    -- each_body_chunk stops at mp_scan_mb; a field placed after that much
+    -- file data would go unread, so such a body is refused instead. The
+    -- size comes from Content-Length, or from the temp file for a chunked
+    -- request (a body still in memory is far below the limit).
+    local mb = tonumber(state.cfg.mp_scan_mb) or 64
+    local size = tonumber(ngx.var.content_length or '')
+    if not size and not ngx.req.get_body_data() then
+        local fp = ngx.req.get_body_file()
+        local f = fp and io.open(fp, 'rb')
+        if f then size = f:seek('end'); f:close() end
+    end
+    if size and size > mb * 1048576 then
+        return nil, 0, fmt('multipart body %d bytes > mp_scan_mb %d MB', size, mb), 413
+    end
+
+    local args, count, err = {}, 0, nil
+    -- the body opens with the delimiter: a leading '\n' lets the marker
+    -- search find it like every later one
+    local st = { mode = 'pre', carry = '\n', part = {}, hdrs = 0 }
+
+    local function add(piece)
+        local p = st.part
+        if p.len < MP_VALUE_MAX and piece ~= '' then
+            piece = piece:sub(1, MP_VALUE_MAX - p.len)
+            p.buf[#p.buf + 1] = piece
+            p.len = p.len + #piece
+        end
+    end
+    local function finish()
+        local p = st.part
+        local v = concat(p.buf)
+        local old = args[p.name]
+        if old == nil then args[p.name] = v
+        elseif type(old) == 'table' then old[#old + 1] = v
+        else args[p.name] = { old, v } end
+    end
+
+    each_body_chunk(function(chunk)
+        local buf = st.carry .. chunk
+        local pos = 1
+        while true do
+            local mode = st.mode
+            if mode == 'end' then break
+            elseif mode == 'hdr' then
+                local nl = buf:find('\n', pos, true)
+                if not nl then break end
+                local l = buf:sub(pos, nl - 1)
+                if l:sub(-1) == '\r' then l = l:sub(1, -2) end
+                pos = nl + 1
+                if l == '' then
+                    local p = st.part
+                    if p.name and not p.file then
+                        count = count + 1
+                        if count > limit then err = fmt('%d+ multipart fields', count); return true end
+                        p.buf, p.len = {}, 0
+                        st.mode = 'text'
+                    else
+                        st.mode = 'file'
+                    end
+                else
+                    st.hdrs = st.hdrs + 1
+                    if st.hdrs > 64 then err = 'too many headers in one multipart part'; return true end
+                    local low = l:lower()
+                    if low:sub(1, 20) == 'content-disposition:' then
+                        if low:find('filename%*?=') then st.part.file = true end
+                        local _, e = low:find('[;%s]name="')
+                        if e then
+                            st.part.name = l:sub(e + 1):match('^([^"]*)')
+                        else
+                            _, e = low:find('[;%s]name=')
+                            if e then st.part.name = l:sub(e + 1):match('^([^;%s]*)') end
+                        end
+                    end
+                end
+            elseif mode == 'delim' then
+                -- buf at pos is "\n--boundary": "--" after it closes the body,
+                -- anything else runs to the end of the line
+                local after = pos + #marker
+                if #buf < after + 1 then break end
+                if buf:sub(after, after + 1) == '--' then st.mode = 'end'; return true end
+                local nl = buf:find('\n', after, true)
+                if not nl then break end
+                pos = nl + 1
+                st.mode, st.part, st.hdrs = 'hdr', {}, 0
+            else                                            -- pre / text / file
+                local idx = buf:find(marker, pos, true)
+                if idx then
+                    if mode == 'text' then
+                        local c = buf:sub(pos, idx - 1)
+                        if c:sub(-1) == '\r' then c = c:sub(1, -2) end
+                        add(c); finish()
+                    end
+                    pos, st.mode = idx, 'delim'
+                else
+                    -- keep enough of the tail for a marker split across
+                    -- chunks (plus the '\r' in front of it)
+                    local safe = #buf - #marker - 1
+                    if safe >= pos then
+                        if mode == 'text' then add(buf:sub(pos, safe)) end
+                        pos = safe + 1
+                    end
+                    break
+                end
+            end
+        end
+        st.carry = buf:sub(pos)
+        -- no header or delimiter line is this long
+        if #st.carry > 65536 then err = 'oversized multipart header line'; return true end
+    end)
+    -- a body cut short (or past mp_scan_mb) still has its last field judged
+    if not err and st.mode == 'text' then finish() end
+    return args, count, err
+end
+
 local function form_body(ctx)
     if ctx.body_read then return ctx.body end
     ctx.body_read = true
     if ctx.method ~= 'POST' and ctx.method ~= 'PUT' and ctx.method ~= 'PATCH' then return nil end
-    local ct = ngx.var.content_type or ''
-    if not ct:find('application/x%-www%-form%-urlencoded') then return nil end
-    local b = raw_body()
-    ctx.body_raw = b
-    -- count fields on the raw body: a decoded value may contain '&'
-    if b then local _, n = b:gsub('&', ''); ctx.body_fields = n + 1 end
-    ctx.body = b and ngx.unescape_uri(b) or nil
+    local ct = (ngx.var.content_type or ''):lower()
+    if ct:find('application/x-www-form-urlencoded', 1, true) then
+        local b = raw_body()
+        ctx.body_raw = b
+        -- count fields on the raw body: a decoded value may contain '&'
+        if b then local _, n = b:gsub('&', ''); ctx.body_fields = n + 1 end
+        ctx.body = b and ngx.unescape_uri(b) or nil
+    elseif ct:find('multipart/form-data', 1, true) then
+        -- PHP puts multipart text fields in $_POST exactly like urlencoded
+        -- ones, so they get every check a form body gets
+        local args, n, err, status = multipart_fields(ngx.var.content_type)
+        ctx.body_fields, ctx.body_err, ctx.body_err_status = n, err, status
+        if args then
+            ctx.body_args = args
+            local parts = {}
+            for k, v in pairs(args) do
+                if type(v) == 'table' then
+                    for _, x in ipairs(v) do parts[#parts + 1] = k .. '=' .. x end
+                else
+                    parts[#parts + 1] = k .. '=' .. v
+                end
+            end
+            ctx.body = concat(parts, '&')
+        end
+    end
     return ctx.body
+end
+
+-- The form body decoded into name -> value(s), urlencoded or multipart.
+local function body_args(ctx)
+    local _ = form_body(ctx)
+    if ctx.body_args then return ctx.body_args end
+    if not ctx.body_raw then return nil end
+    ctx.body_args = ngx.decode_args(ctx.body_raw, arg_limit())
+    return ctx.body_args
 end
 
 -- ---------------- browser verification ----------------
@@ -1552,29 +1741,10 @@ end
 -- The body is streamed line by line (memory or temp file), so a large
 -- upload never sits in lua memory in one piece.
 
-local function each_body_chunk(fn)
-    local data = ngx.req.get_body_data()
-    if data then return fn(data) end
-    local fp = ngx.req.get_body_file()
-    if not fp then return end
-    local f = io.open(fp, 'rb')
-    if not f then return end
-    local limit = (tonumber(state.cfg.mp_scan_mb) or 64) * 1048576
-    local seen = 0
-    while seen < limit do
-        local chunk = f:read(262144)
-        if not chunk then break end
-        seen = seen + #chunk
-        local stop = fn(chunk)
-        if stop then f:close(); return stop end
-    end
-    f:close()
-end
-
 -- returns (rule, reason) for the first violation, or nil
 local function inspect_multipart(sc, ct)
     local cfg = state.cfg
-    local boundary = ct:match('boundary="([^"]+)"') or ct:match('boundary=([^;%s]+)')
+    local boundary = mp_boundary(ct)
     if not boundary or #boundary > 200 then
         return 'form-data', 'multipart without a usable boundary'
     end
@@ -1767,7 +1937,7 @@ local function site_rules_check(site, sr, ctx, ips, cfg)
     for i = 1, #sr.purl do
         local P = sr.purl[i]
         if match_any({ P.path }, path) then
-            local v = ngx.req.get_uri_args()[P.param]
+            local v = ngx.req.get_uri_args(arg_limit())[P.param]
             if type(v) == 'table' then v = v[1] end
             if v ~= P.value then
                 return deny(ips, site, 'protected-url', path, 403)
@@ -1812,8 +1982,8 @@ local function site_rules_check(site, sr, ctx, ips, cfg)
     for i = 1, #sr.ufilter do
         local F = sr.ufilter[i]
         if match_any({ F.path }, path) then
-            local hit = args_hit(ngx.req.get_uri_args(200), F.rule)
-            if not hit and form_body(ctx) then hit = args_hit(ngx.decode_args(ctx.body_raw or '', 300), F.rule) end
+            local hit = args_hit(ngx.req.get_uri_args(arg_limit()), F.rule)
+            if not hit and form_body(ctx) then hit = args_hit(body_args(ctx), F.rule) end
             if hit then
                 ngx.ctx.wafpro_rx = F.rule
                 return deny(ips, site, 'url-filter', hit, tonumber(cfg.get_status) or 403)
@@ -1884,11 +2054,11 @@ local function semantic_check(ctx, kinds)
         local kind, why = detect.check(v, kinds)
         if kind then return kind, tostring(k) .. '=' .. v:sub(1, 120) .. ' (' .. why .. ')' end
     end
-    local kind, why = each_value(ngx.req.get_uri_args(200), judge)
+    local kind, why = each_value(ngx.req.get_uri_args(arg_limit()), judge)
     if kind then return kind, why end
-    local _ = form_body(ctx)
-    if ctx.body_raw then
-        kind, why = each_value(ngx.decode_args(ctx.body_raw, 300), judge)
+    local ba = body_args(ctx)
+    if ba then
+        kind, why = each_value(ba, judge)
         if kind then return kind, why end
     end
     local jb = json_body(ctx)
@@ -2044,6 +2214,17 @@ function _M.access()
             return deny(ips, site, 'get', fmt('%d query parameters', n + 1), tonumber(cfg.get_status) or 403)
         end
     end
+    -- the same for a form body: only arg_limit() fields are decoded and
+    -- judged, so a body padded past it must not get through at all
+    if form_body(ctx) or ctx.body_err then
+        if ctx.body_err then
+            return deny(ips, site, 'post', ctx.body_err,
+                        ctx.body_err_status or tonumber(cfg.post_status) or 403)
+        end
+        if (ctx.body_fields or 0) > arg_limit() then
+            return deny(ips, site, 'post', fmt('%d form parameters', ctx.body_fields), tonumber(cfg.post_status) or 403)
+        end
+    end
 
     -- oversized headers (buffer-overflow probes, cache poisoning)
     for i = 1, #state.hdr_limits do
@@ -2070,7 +2251,7 @@ function _M.access()
     if sc.body_max > 0 then
         local cl = tonumber(ngx.var.content_length or '')
         local ct = ngx.var.content_type or ''
-        if cl and cl > sc.body_max * 1024 and not ct:find('multipart/form%-data') then
+        if cl and cl > sc.body_max * 1024 and not ct:lower():find('multipart/form%-data') then
             return deny(ips, site, 'http-package', fmt('%d bytes > %d KB', cl, sc.body_max), 413)
         end
     end
@@ -2217,9 +2398,8 @@ function _M.access()
 
     -- weak password defense
     if cfg.weak_pass == true and ctx.method == 'POST' then
-        local _ = form_body(ctx)
-        if ctx.body_raw then
-            local args = ngx.decode_args(ctx.body_raw, 100)
+        local args = body_args(ctx)
+        if args then
             for k, v in pairs(args) do
                 if PASS_FIELDS[tostring(k):lower()] and type(v) == 'string' and WEAK[v:lower()] then
                     return deny(ips, site, 'weak-password', 'login with a common password', 403)
@@ -2232,7 +2412,7 @@ function _M.access()
     -- a pattern matched across the whole string fires on text that spans
     -- two unrelated fields
     if sc.get and ngx.var.args then
-        local k, v = each_value(ngx.req.get_uri_args(200), regex_judge(rx(sc, 'get'), false))
+        local k, v = each_value(ngx.req.get_uri_args(arg_limit()), regex_judge(rx(sc, 'get'), false))
         if k then
             return deny(ips, site, 'get', k .. '=' .. v, tonumber(cfg.get_status) or 403)
         end
@@ -2251,7 +2431,7 @@ function _M.access()
         if sc.post then
             local body = form_body(ctx)
             if body then
-                local k, v = each_value(ngx.decode_args(ctx.body_raw or '', 300), regex_judge(rx(sc, 'post'), true))
+                local k, v = each_value(body_args(ctx), regex_judge(rx(sc, 'post'), true))
                 if k then
                     return deny(ips, site, 'post', k .. '=' .. v, tonumber(cfg.post_status) or 403)
                 end
@@ -2259,9 +2439,6 @@ function _M.access()
                 if body:find('data:', 1, true) and
                    ngx.re.find(body, [[data:[^;,]{0,80}(php|jsp|x-httpd)[^;,]{0,40};base64,]], 'joi') then
                     return deny(ips, site, 'upload-ext', 'base64 data URI script', tonumber(cfg.post_status) or 403)
-                end
-                if (ctx.body_fields or 0) > (tonumber(cfg.max_params) or 8000) then
-                    return deny(ips, site, 'post', fmt('%d form parameters', ctx.body_fields), tonumber(cfg.post_status) or 403)
                 end
             end
             -- JSON APIs carry the same payloads; JSON escapes (\u0027 for
@@ -2292,7 +2469,7 @@ function _M.access()
                 return deny(ips, site, rule, why, tonumber(cfg.php2shell_status) or 403)
             end
         end
-        if next(sc.upload_ext) and ct:find('multipart/form%-data') then
+        if next(sc.upload_ext) and ct:lower():find('multipart/form%-data') then
             ngx.req.read_body()
             local body = ngx.req.get_body_data()
             if not body then

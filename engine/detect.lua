@@ -444,14 +444,21 @@ end
 -- kinds: table of enabled detector names, e.g. { sqli=true, xss=true }
 function _M.check(v, kinds)
     if type(v) ~= 'string' or v == '' then return nil end
-    -- the common case: plain words, numbers, slugs, emails — nothing to parse
+    -- the common case: plain words, numbers, slugs, emails — nothing to parse.
+    -- Paths are built from exactly those characters (../../etc/passwd,
+    -- file:///etc/passwd), so a plain value still goes through lfi().
+    local plain
     if li then
-        if not find(v, '[^%w%.,_:@/%-]') then return nil end
-    elseif not find(v, '[^%w%s%.,_:@/%-]') and not find(lower(v), '%f[%w]union%f[^%w]')
-       and not find(lower(v), '%f[%w]order%s+by%f[^%w]') and not find(v, '%.%./') then
-        return nil
+        plain = not find(v, '[^%w%.,_:@/%-]')
+    else
+        plain = not find(v, '[^%w%s%.,_:@/%-]') and not find(lower(v), '%f[%w]union%f[^%w]')
+            and not find(lower(v), '%f[%w]order%s+by%f[^%w]')
     end
     local r
+    if plain then
+        if kinds.lfi then r = _M.lfi(v); if r then return 'lfi', r end end
+        return nil
+    end
     if kinds.sqli then r = _M.sqli(v); if r then return 'sqli', r end end
     if kinds.xss then r = _M.xss(v); if r then return 'xss', r end end
     if kinds.cmdi then r = _M.cmdi(v); if r then return 'cmdi', r end end
