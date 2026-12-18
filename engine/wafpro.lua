@@ -1396,6 +1396,21 @@ local function multipart_fields(ct)
     local limit = arg_limit()
     ngx.req.read_body()
 
+    -- each_body_chunk stops at mp_scan_mb; a field placed after that much
+    -- file data would go unread, so such a body is refused instead. The
+    -- size comes from Content-Length, or from the temp file for a chunked
+    -- request (a body still in memory is far below the limit).
+    local mb = tonumber(state.cfg.mp_scan_mb) or 64
+    local size = tonumber(ngx.var.content_length or '')
+    if not size and not ngx.req.get_body_data() then
+        local fp = ngx.req.get_body_file()
+        local f = fp and io.open(fp, 'rb')
+        if f then size = f:seek('end'); f:close() end
+    end
+    if size and size > mb * 1048576 then
+        return nil, 0, fmt('multipart body %d bytes > mp_scan_mb %d MB', size, mb), 413
+    end
+
     local args, count, err = {}, 0, nil
     -- the body opens with the delimiter: a leading '\n' lets the marker
     -- search find it like every later one
@@ -1509,8 +1524,8 @@ local function form_body(ctx)
     elseif ct:find('multipart/form-data', 1, true) then
         -- PHP puts multipart text fields in $_POST exactly like urlencoded
         -- ones, so they get every check a form body gets
-        local args, n, err = multipart_fields(ngx.var.content_type)
-        ctx.body_fields, ctx.body_err = n, err
+        local args, n, err, status = multipart_fields(ngx.var.content_type)
+        ctx.body_fields, ctx.body_err, ctx.body_err_status = n, err, status
         if args then
             ctx.body_args = args
             local parts = {}
@@ -2203,7 +2218,8 @@ function _M.access()
     -- judged, so a body padded past it must not get through at all
     if form_body(ctx) or ctx.body_err then
         if ctx.body_err then
-            return deny(ips, site, 'post', ctx.body_err, tonumber(cfg.post_status) or 403)
+            return deny(ips, site, 'post', ctx.body_err,
+                        ctx.body_err_status or tonumber(cfg.post_status) or 403)
         end
         if (ctx.body_fields or 0) > arg_limit() then
             return deny(ips, site, 'post', fmt('%d form parameters', ctx.body_fields), tonumber(cfg.post_status) or 403)
