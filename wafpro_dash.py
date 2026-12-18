@@ -395,7 +395,6 @@ def waf_stats(day=None):
     out['top_domains'] = sorted([{'domain': k, 'count': v} for k, v in dom_count.items()],
                                 key=lambda x: x['count'], reverse=True)[:10]
     out['by_rule'] = dict(rule_count)
-    out['recent'].reverse()
     return cache_set(key, out)
 
 

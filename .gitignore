@@ -40,3 +40,4 @@ site_rule_off.json
 # local tooling
 graft/
 .ignore
+.workbuddy-ai/*
